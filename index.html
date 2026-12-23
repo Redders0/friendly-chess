@@ -45,7 +45,7 @@ body:has(#panel:not([hidden])) #b{width:min(96vw,max(70vh,100vh - 170px),820px)}
 </div>
 <dialog id="end" aria-labelledby="endt"><div id="confetti" aria-hidden="true"></div><div id="endk"></div><h2 id="endt"></h2><p id="endp"></p><div class="r"><button id="again">Play again</button><button id="close">View board</button></div></dialog>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const $=i=>document.getElementById(i),g=new Chess();
 const V={p:100,n:320,b:330,r:500,q:900,k:0};
@@ -163,7 +163,7 @@ if(mode==='off')return;
 engine([+$('depth').value,0,0],m=>{if(mode==='auto'){g.move(m);sel=null;think()}else{hint=m;draw()}})}
 function tap(sq){
 if(g.turn()!==$('side').value||$('mode').value==='auto')return;
-if(sel&&g.move({from:sel,to:sq,promotion:'q'})){if(join&&conn)conn.send({from:sel,to:sq});sel=null;think();return}
+if(sel&&g.move({from:sel,to:sq,promotion:'q'})){if(join&&conn)conn.send({from:sel,to_:sq});sel=null;think();return}
 const p=g.get(sq);sel=sq!==sel&&p&&p.color===g.turn()?sq:null;draw()}
 const newGame=()=>{g.reset();sel=null;think()};
 $('new').onclick=newGame;
@@ -182,19 +182,32 @@ $('opp').onchange=()=>{const bot=vsBot();$('botopts').hidden=!bot;$('netrow').hi
 if(bot&&conn&&!conn.open)conn.close();newGame()};
 let taps=0,tt;$('title').onclick=()=>{if(join)return;clearTimeout(tt);tt=setTimeout(()=>taps=0,900);if(++taps===3){$('panel').hidden=!$('panel').hidden;taps=0}};
 draw();
-const peer=new Peer(),say=t=>$('net').textContent=t;
-peer.on('error',()=>say('Connection problem. Both refresh, then use a new invite link.'));
-function wire(c){conn=c;
-c.on('open',()=>{if(vsBot())return c.close();$('opp').disabled=true;say(join?'Connected':'Friend connected');send()});
-c.on('close',()=>{$('opp').disabled=false;say('Disconnected')});
-c.on('data',d=>{
-if(join){g.load(d.fen);drawn=!!d.drawn;$('side').value=d.you;sel=null;draw()}
-else if(g.turn()!==$('side').value&&g.move({from:d.from,to:d.to,promotion:'q'})){sel=null;think()}})}
-peer.on('open',id=>{
-if(join){$('side').value='b';$('ctl').hidden=true;draw();wire(peer.connect(join,{reliable:true}));return}
-say('Send your friend the invite link');$('invite').hidden=false;
-const link=location.href.split('#')[0]+'#join='+id;
-$('invite').onclick=()=>navigator.clipboard.writeText(link).then(()=>say('Link copied'),()=>prompt('Copy this link',link))});
-peer.on('connection',c=>{if(vsBot()||conn&&conn.open)c.close();else wire(c)});
+// Moves travel through a free public relay, so the two computers never need a direct connection.
+const say=t=>$('net').textContent=t;
+const rand=()=>Array.from(crypto.getRandomValues(new Uint32Array(3)),n=>n.toString(36)).join('');
+const room=join||rand(),me=rand(),base='friendlychess/'+room;
+const inbox=base+(join?'/guest':'/host'),outbox=base+(join?'/host':'/guest');
+let friend=null;
+if(join){$('side').value='b';$('ctl').hidden=true;draw()}
+const net=mqtt.connect('wss://broker.emqx.io:8084/mqtt',{reconnectPeriod:2000,will:{topic:outbox,payload:JSON.stringify({id:me,bye:1}),qos:1}});
+const post=d=>net.publish(outbox,JSON.stringify({...d,id:me,to:friend}),{qos:1});
+conn={open:false,send:post,close(){}};
+const hello=()=>{if(join&&net.connected&&!conn.open)post({hello:1})};
+setInterval(hello,3000);
+net.on('connect',()=>net.subscribe(inbox,{qos:1},()=>{
+if(join){conn.open=false;say('Waiting for your friend…');hello();return}
+if(!conn.open)say('Send your friend the invite link');$('invite').hidden=false}));
+net.on('offline',()=>say('Connection lost. Trying again…'));
+net.on('message',(t,msg)=>{let d;try{d=JSON.parse(msg)}catch{return}
+if(join){
+if(d.bye){conn.open=false;say('Your friend left. They may need to send a new link.')}
+else if(d.fen&&d.to===me){conn.open=true;say('Connected');g.load(d.fen);drawn=!!d.drawn;$('side').value=d.you;sel=null;draw()}
+return}
+if(d.hello){if(vsBot()||friend&&friend!==d.id)return;friend=d.id;conn.open=true;$('opp').disabled=true;say('Friend connected');send()}
+else if(d.id!==friend)return;
+else if(d.bye){friend=null;conn.open=false;$('opp').disabled=false;say('Disconnected')}
+else if(g.turn()!==$('side').value&&g.move({from:d.from,to:d.to_,promotion:'q'})){sel=null;think()}});
+const link=location.href.split('#')[0]+'#join='+room;
+$('invite').onclick=()=>navigator.clipboard.writeText(link).then(()=>say('Link copied'),()=>prompt('Copy this link',link));
 </script>
 </body></html>
